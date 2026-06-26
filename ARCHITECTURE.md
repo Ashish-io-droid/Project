@@ -1,124 +1,201 @@
-# System Architecture & Technical Deep Dive
+# Exhaustive Technical Architecture & Function Logic Reference
 
-This document provides a highly detailed, technical explanation of the internal workings of the In-Memory Cache System. It explains the foundational data structures, the mathematical algorithms driving the eviction policies, and the concurrency model that allows the system to scale across multiple threads.
-
----
-
-## 1. Core Philosophy
-
-The primary objective of this system is **O(1) execution time** for all critical path operations (Put, Get, Evict). To achieve this without unpredictable memory allocations or hidden $O(N)$ behaviors, we do not rely on standard library containers like `std::list` or `std::unordered_map` for the core eviction logic. Instead, every structural component is custom-built, highly optimized, and deterministic.
+This document serves as the ultimate technical reference for the In-Memory Cache System. It goes beyond high-level architecture and details the explicit algorithmic logic, policy rules, and function-by-function behaviors that drive the system.
 
 ---
 
-## 2. Foundational Data Structures
+## 1. The Core Strategy Interface: `IEvictionPolicy<K>`
 
-### 2.1 Sentinel-based Doubly Linked List
-**File:** `include/ds/doubly_linked_list.h`
+At the heart of the system is the `IEvictionPolicy<K>` interface. This decouples the **what** (the key-value data) from the **how** (the rules dictating which key is evicted when memory is full).
 
-The backbone of every eviction policy is the custom `DoublyLinkedList<T>`.
+### 1.1 Interface Methods & Their Logical Roles
 
-**The Sentinel Design:**
-Traditional linked lists use `nullptr` to mark the beginning and end of the list. This requires constant branch checking (`if (head == nullptr)`, `if (node->prev != nullptr)`) during every insertion and deletion. 
-
-We eliminate this by allocating two **Sentinel Nodes** (a dummy head and a dummy tail) that never hold actual data. 
-```text
-[HEAD Sentinel] ⟷ [Node A] ⟷ [Node B] ⟷ [TAIL Sentinel]
-```
-Because every real node is guaranteed to have a valid `prev` and `next` pointer, moving a node to the front (an operation that happens millions of times a second in LRU) requires zero `if` statements. It is pure, branchless pointer arithmetic.
-
-### 2.2 Separate-Chaining Hash Map
-**File:** `include/ds/hash_map.h`
-
-To achieve $O(1)$ lookup times for cache keys, we use a custom `HashMap<K, V>`. 
-- **Collision Resolution:** Separate chaining. Each bucket contains a singly-linked list of `HashEntry` nodes.
-- **Rehashing:** When the load factor exceeds 0.75, the bucket array is doubled, and entries are mathematically redistributed to minimize chain lengths. 
-- **Integration:** The hash map doesn't just store values; in the policies, it maps `Key -> DLLNode*`, allowing us to find a node in the Doubly Linked List in $O(1)$ time to move or evict it.
+*   `virtual void onAccess(const K& key)`: 
+    *   **Trigger:** Called by the Cache Engine every time an existing key is successfully retrieved via `get()` or updated via `put()`.
+    *   **Responsibility:** Updates the policy's internal metadata (e.g., moving a node to the front of a list, incrementing a frequency counter).
+*   `virtual std::optional<K> onInsert(const K& key)`:
+    *   **Trigger:** Called by the Cache Engine when a *new* key is inserted via `put()`.
+    *   **Responsibility:** Registers the new key in the policy's tracking structures. **Crucially, it also handles eviction.** If the policy is at capacity, this function applies its specific mathematical rules to select a victim, removes the victim from its tracking structures, and returns the victim's key. The Cache Engine then deletes the victim's data.
+*   `virtual void onWarmInsert(const K& key)`:
+    *   **Trigger:** Called exclusively during a runtime **Hot-Swap**.
+    *   **Responsibility:** Registers a key directly into the policy *without* triggering eviction. This allows a new policy to ingest 10,000 keys from an old policy without accidentally evicting itself during the transfer.
+*   `virtual void remove(const K& key)`:
+    *   **Trigger:** Called when a user explicitly deletes a key.
+    *   **Responsibility:** Wipes all metadata associated with the key from the policy.
+*   `virtual std::vector<K> exportKeys() const`:
+    *   **Trigger:** Called during Hot-Swapping or CLI `keys` command.
+    *   **Responsibility:** Dumps all tracked keys in a deterministic order (usually Least-Valuable to Most-Valuable) so they can be replayed into a new policy.
 
 ---
 
-## 3. The Eviction Policies (The Algorithms)
+## 2. Policy 1: Least Recently Used (LRU)
 
-The system abstracts eviction logic behind the `IEvictionPolicy<K>` strategy interface. 
+**Philosophy:** Temporal locality. Keys accessed recently are most likely to be accessed again.
 
-**Design Insight:** Why doesn't the interface have an `evict()` method?
-Originally, we considered a standalone `evict()` method. However, advanced policies like ARC need to know *what key is causing the eviction* to update its ghost lists. Thus, eviction is baked into `std::optional<K> onInsert(const K& key)`, which registers the new key and returns the victim key if the cache is full.
+### 2.1 Internal Data Structures
+*   `DoublyLinkedList<K> list_`: Maintains the recency order. The `HEAD` is the Most Recently Used (MRU). The `TAIL` is the Least Recently Used (LRU).
+*   `HashMap<K, DLLNode<K>*> key_to_node_`: Provides $O(1)$ lookup to find where a key is inside the linked list.
 
-### 3.1 Least Recently Used (LRU)
-**File:** `include/cache/policies/lru_policy.h`
-- **Mechanism:** A single Doubly Linked List.
-- **onInsert:** New items are pushed to the `HEAD` (Most Recently Used).
-- **onAccess:** The accessed item is unlinked from its current position and moved to the `HEAD`.
-- **Eviction:** The item at the `TAIL` (Least Recently Used) is popped.
+### 2.2 Function-by-Function Logic
 
-### 3.2 O(1) Least Frequently Used (LFU)
-**File:** `include/cache/policies/lfu_policy.h`
-- **Mechanism:** A 2D data structure (based on the 2010 paper by Shah et al.). We maintain a hash map of `Frequency -> DoublyLinkedList`. 
-- **The min_freq_ Optimization:** Finding the minimum frequency to evict would normally take $O(N)$ or require an $O(\log N)$ min-heap. We solve this by maintaining a `min_freq_` variable. 
-  - On `onInsert`, `min_freq_` is forced to `1`.
-  - On `onAccess`, if the node's frequency was equal to `min_freq_` and its bucket becomes empty after promotion, `min_freq_` is incremented.
-- **Eviction:** We instantly look up the DLL for `min_freq_` and pop its `TAIL`. This elegantly breaks frequency ties using LRU.
+#### `onAccess(key)`
+1. Look up the key in `key_to_node_`.
+2. Call `list_.moveToFront(node)`. 
+   * *Optimization:* The DLL checks `if (node->prev == head_) return;` to avoid doing pointer swaps if the node is already at the MRU position.
 
-### 3.3 Adaptive Replacement Cache (ARC)
-**File:** `include/cache/policies/arc_policy.h`
-- **Mechanism:** Invented by Megiddo & Modha (IBM), ARC balances recency and frequency dynamically. It maintains four lists:
-  - $T_1$: Recent items (Top).
-  - $T_2$: Frequent items (Top).
-  - $B_1$: Ghost list for $T_1$ (Bottom). Tracks recently evicted items.
-  - $B_2$: Ghost list for $T_2$ (Bottom). Tracks frequently evicted items.
-- **The Adaptation Parameter ($p$):** $p$ is the target size of $T_1$. 
-  - If a cache miss occurs but the key is in the $B_1$ ghost list, it means our recency list ($T_1$) is too small. We **increase** $p$.
-  - If it hits $B_2$, our frequency list ($T_2$) is too small. We **decrease** $p$.
-- **Result:** ARC self-tunes instantly. It acts like LFU during Zipf workloads and like LRU during temporal workloads. It is entirely resistant to sequential "Scan Attacks" because scanned items get trapped in $T_1 \rightarrow B_1$ and never flush out the hot data in $T_2$.
+#### `onInsert(key)`
+1. **Eviction Check:** If `size == capacity`:
+   * Identify the victim: `victim_key = list_.back()->data` (the node just before the `TAIL` sentinel).
+   * Pop the victim: `list_.popBack()`.
+   * Remove victim from map: `key_to_node_.remove(victim_key)`.
+2. **Insertion:**
+   * Push the new key to the MRU position: `node = list_.pushFront(key)`.
+   * Add to map: `key_to_node_.insert(key, node)`.
+3. Return `victim_key` (or `std::nullopt` if no eviction occurred).
 
 ---
 
-## 4. The Cache Engine & Hot-Swapping
+## 3. Policy 2: O(1) Least Frequently Used (LFU)
 
-### 4.1 The Core Coordinator
-**File:** `include/cache/cache.h`
+**Philosophy:** Popularity. Keys accessed the most total times are most likely to be accessed again.
+**Algorithmic Challenge:** A naive LFU requires scanning all keys to find the minimum frequency ($O(N)$) or maintaining a Min-Heap ($O(\log N)$). We implement the $O(1)$ algorithm by Shah et al.
 
-The `Cache<K,V>` class marries the actual `value` storage with the eviction policy.
-- **Thread Safety:** Every operation is guarded by a `std::mutex`. 
-  - *Why not a `shared_mutex` for `get()`?* Because `get()` calls `policy->onAccess()`, which mutates the internal pointers of the Doubly Linked List. Therefore, reads are mathematically equivalent to writes in an LRU/LFU cache, requiring an exclusive lock.
+### 3.1 Internal Data Structures
+*   `HashMap<size_t, DoublyLinkedList*> freq_to_list_`: Maps a frequency integer (e.g., `5`) to a Doubly Linked List containing all keys that have been accessed exactly 5 times.
+*   `HashMap<K, DLLNode*> key_to_node_`: $O(1)$ lookup for a key's node.
+*   `size_t min_freq_`: An integer tracking the current lowest frequency in the cache.
 
-### 4.2 Runtime Hot-Swapping
-How do we switch from LRU to ARC in real-time without dropping the cache?
-1. The engine acquires an exclusive lock.
-2. It calls `exportKeys()` on the old policy, which dumps all tracked keys in chronological order.
-3. It instantiates the new policy.
-4. It replays the exported keys into the new policy using `onWarmInsert()`. 
-  - *Why `onWarmInsert` instead of `onInsert`?* Standard insertion triggers evictions. If we are migrating 10,000 keys into a capacity-10,000 cache, the 10,000th key would normally trigger an eviction. `onWarmInsert` registers the metadata silently.
-5. The pointers are swapped, and the lock is released. Zero data loss.
+### 3.2 Function-by-Function Logic
 
----
+#### `onAccess(key)`
+1. Find the node via `key_to_node_`. Retrieve its current frequency `f = node->freq`.
+2. Unlink the node from the DLL at `freq_to_list_[f]`.
+3. **The Core Trick:** If `freq_to_list_[f]` is now empty, AND `f == min_freq_`, we increment `min_freq_++`. This guarantees we never have to search for the new minimum.
+4. Increment the node's frequency to `f + 1`.
+5. Insert the node at the `HEAD` of the DLL at `freq_to_list_[f + 1]`.
 
-## 5. High-Concurrency: The Sharded Cache
-
-**File:** `include/cache/sharded_cache.h`
-
-Because every `get()` requires an exclusive lock, a single `Cache` becomes a massive bottleneck in a highly concurrent environment. 
-
-**The Solution: Lock Striping (Sharding)**
-The `ShardedCache` acts as a proxy. It instantiates $N$ independent `Cache` objects (shards), each with its own mutex.
-When a client requests `put("user:42")`, the Sharded Cache calculates:
-```cpp
-size_t index = std::hash<K>{}("user:42") % num_shards_;
-```
-It routes the request to that specific shard. Because Thread A and Thread B are statistically likely to hash to different shards, they acquire different mutexes, resulting in **zero lock contention**. 
-
-Benchmarks confirm that scaling from 1 thread to 4 threads results in a >2x throughput increase (from 1.4M to 3.0M ops/sec), whereas a global lock degrades performance as threads increase.
+#### `onInsert(key)`
+1. **Eviction Check:** If `size == capacity`:
+   * Look up the DLL for `min_freq_`.
+   * The victim is the `TAIL` of this list (this gracefully breaks frequency ties using LRU logic).
+   * Unlink victim, remove from maps.
+2. **Insertion:**
+   * The new key has a frequency of `1`.
+   * **Crucial Step:** Force `min_freq_ = 1` (since a new key with freq 1 is guaranteed to be the lowest).
+   * Insert new key at the `HEAD` of `freq_to_list_[1]`.
+3. Return the victim.
 
 ---
 
-## 6. Telemetry & Benchmarking
+## 4. Policy 3: Adaptive Replacement Cache (ARC)
 
-### 6.1 The Observer Pattern
-**File:** `include/cache/telemetry_collector.h`
+**Philosophy:** Self-tuning. Dynamically shifts cache space between Recency and Frequency based on the incoming workload. Resistant to "Scan Attacks".
 
-We decouple metric tracking from the cache using an `ICacheObserver`. The `TelemetryCollector` hooks into cache events (`onHit`, `onMiss`, `onEviction`) using `std::atomic` counters for lock-free metric gathering. It also implements a circular buffer (rolling window) to track recent hit rates dynamically.
+### 4.1 Internal Data Structures
+ARC maintains 4 separate lists (using our custom Doubly Linked Lists) and a floating parameter `p`:
+*   `T1` (Top 1): Keys accessed exactly once recently (Recency).
+*   `T2` (Top 2): Keys accessed multiple times (Frequency).
+*   `B1` (Bottom 1): Ghost list of keys evicted from `T1`. Contains no data, just keys.
+*   `B2` (Bottom 2): Ghost list of keys evicted from `T2`. Contains no data, just keys.
+*   `p` (Target size for T1): Adapts continuously. $0 \le p \le capacity$.
 
-### 6.2 The Zipf Generator & Benchmark Suite
-**Files:** `include/benchmark/*`
+### 4.2 The `replace()` Internal Function (The Eviction Engine)
+Before ARC inserts a new key, if the cache is full, it must evict something. It calls the private `replace(key)` function:
+1. **Rule:** Should we evict from Recency (`T1`) or Frequency (`T2`)?
+2. If `T1` is larger than our target `p` (i.e., $|T1| > p$), OR (the incoming key is in `B2` AND $|T1| == p$):
+   * We have too much recency data. Evict the LRU item (tail) from `T1`.
+   * Move the evicted item's key into the MRU (head) of `B1`.
+3. Else:
+   * We have too much frequency data. Evict the LRU item (tail) from `T2`.
+   * Move the evicted item's key into the MRU (head) of `B2`.
 
-To mathematically validate the cache, we generate traces following a Zipfian distribution, where a small number of keys make up the vast majority of requests.
-- **Inverse Transform Sampling:** Generating Zipf traces naively is $O(N)$. We precompute the Cumulative Distribution Function (CDF) array on startup in $O(N)$. During trace generation, we generate a random float between $0$ and $1$, and use `std::lower_bound` (Binary Search) to find the key in $O(\log N)$ time, allowing us to generate 5,000,000 trace requests in milliseconds.
+### 4.3 Function-by-Function Logic
+
+#### `onAccess(key)`
+1. The key was found in either `T1` or `T2`.
+2. In either case, remove it from its current list and push it to the MRU (head) of `T2`. (A second access proves it is a frequent item).
+
+#### `onInsert(key)`
+*Case A: Key is in Ghost List B1 (A "Phantom Hit")*
+1. This means the key *was* in `T1`, got evicted, and now the user wants it again. This proves our Recency list (`T1`) was too small.
+2. **Adapt:** Increase `p`: `p = min(capacity, p + max(1, |B2| / |B1|))`.
+3. Call `replace(key)` to evict an item to make room.
+4. Remove key from `B1`, insert key data into `T2` (it has now been seen twice).
+
+*Case B: Key is in Ghost List B2 (A "Phantom Hit")*
+1. This means the key *was* in `T2`, got evicted, and is wanted again. This proves our Frequency list (`T2`) was too small.
+2. **Adapt:** Decrease `p`: `p = max(0, p - max(1, |B1| / |B2|))`.
+3. Call `replace(key)` to evict an item.
+4. Remove key from `B2`, insert key data into `T2`.
+
+*Case C: Key is entirely new (A True Miss)*
+1. If the cache is full ($|T1| + |T2| == capacity$), call `replace(key)` to evict.
+2. Insert the new key into the MRU (head) of `T1` (since it has only been seen once).
+3. Ensure Ghost Lists don't grow infinitely: If $|B1| + |B2| > capacity$, pop the LRU items from the ghost lists.
+
+---
+
+## 5. The Cache Engine Coordinator: `Cache<K, V>`
+
+The `Cache` class handles data storage (`storage_` hash map), Thread Synchronization, and Observer notification.
+
+### 5.1 Concurrency Rules (`get` and `put`)
+*   **Rule:** Both `get()` and `put()` utilize a `std::lock_guard<std::mutex>`.
+*   **Why `get()` requires an exclusive lock:** Retrieving a value is mathematically a "read" operation, but in caching, it triggers `policy_->onAccess()`. This function mutates the internal Doubly Linked Lists (moving nodes to the head). If two threads call `get()` simultaneously, they will corrupt the DLL pointers. Thus, reads require exclusive write-locks.
+
+### 5.2 The Hot-Swap Algorithm (`setPolicy`)
+1. Lock the mutex exclusively.
+2. Store `policy_->exportKeys()`. This guarantees we extract keys from least-valuable to most-valuable.
+3. Instantiate the new policy.
+4. Loop through the exported keys, calling `new_policy->onWarmInsert(key)`.
+5. Reassign `policy_ = std::move(new_policy)`.
+*Data safety is guaranteed because the `storage_` map (the actual values) is never touched or cleared during this process.*
+
+---
+
+## 6. Sharding and Thread Safety: `ShardedCache<K,V>`
+
+Because the Cache Engine requires exclusive locks for `get()`, high concurrency environments (like web servers) will experience severe lock contention, degrading performance drastically. 
+
+### 6.1 The Sharding Algorithm
+The `ShardedCache` distributes the workload across $N$ entirely independent `Cache` objects.
+
+*   **Capacity Distribution:** If capacity is `10` and shards is `3`:
+    *   `base_capacity = 10 / 3 = 3`
+    *   `remainder = 10 % 3 = 1`
+    *   Shard 0 gets `3 + 1 = 4`. Shards 1 and 2 get `3`.
+*   **Routing Logic (`shardIndex`):**
+    ```cpp
+    size_t index = std::hash<K>{}(key) % num_shards_;
+    ```
+    Every `get`, `put`, or `remove` hashes the key to deterministically route it to a specific shard. 
+*   **Concurrency Result:** Thread A requesting "User1" routes to Shard 0. Thread B requesting "User2" routes to Shard 1. They acquire different mutexes. Lock contention drops to near zero, resulting in near-linear multi-core scaling.
+
+---
+
+## 7. The Foundation: Custom Data Structures
+
+### 7.1 Doubly Linked List Mechanics
+*   `pushFront(val)`: Creates a new node. Links it between `HEAD` sentinel and `HEAD->next`. Returns the pointer. Time: $O(1)$.
+*   `moveToFront(node)`: Unlinks node (stitches `node->prev` to `node->next`). Relinks it between `HEAD` and `HEAD->next`. No memory allocation occurs. Time: $O(1)$.
+*   `remove(node)`: Unlinks the node and calls `delete`. Time: $O(1)$.
+
+### 7.2 Hash Map Mechanics
+*   `insert(key, val)`: Computes `hash(key) % capacity`. Traverses the singly-linked list at that bucket. If found, updates. If not, pushes a new `HashEntry` to the head of the chain.
+*   `rehash()`: Triggered when `size / capacity > 0.75`. Allocates an array twice the size. Traverses all old chains, recalculates the modulo, and moves the existing `HashEntry` pointers to the new chains without re-allocating node memory.
+
+---
+
+## 8. Telemetry and Benchmarking
+
+### 8.1 Rolling Hit Rate (Circular Buffer)
+The `TelemetryCollector` tracks the last $N$ operations (e.g., 10,000) to provide a real-time hit rate that reacts to workload changes, as opposed to a lifetime average.
+*   It uses a `std::vector<bool> window_` as a circular buffer.
+*   An atomic integer `window_pos_` tracks the write head.
+*   To avoid an $O(N)$ sum every time the user requests the hit rate, it maintains a running `window_hits_` counter. When the write head wraps around, it subtracts the old boolean value at that position before overwriting it.
+
+### 8.2 Zipf Generation (Inverse Transform Sampling)
+To simulate real-world internet traffic, we generate requests using a Zipfian distribution, where item 1 is requested twice as often as item 2.
+*   **Math:** $P(r) = \frac{1/r^s}{H_{N,s}}$ where $H$ is the Harmonic number.
+*   **Generation:** In the constructor, we precompute a Cumulative Distribution Function (CDF) array of size $N$. Time: $O(N)$.
+*   **Sampling:** During benchmark execution, we generate a random float $[0, 1)$. We use `std::lower_bound` (binary search) to find the insertion point in the CDF array. This allows us to generate Zipfian requests in blazing-fast $O(\log N)$ time.
